@@ -1,0 +1,691 @@
+#ifndef COLOR_CARD
+#endif
+
+
+#include "vmsys.h"
+#include "vmio.h"
+#include "vmgraph.h"
+#include "vmchset.h"
+#include "vmstdlib.h"
+#include "vmsim.h"
+#include "vmhttp.h"
+#include <stdio.h>
+#include <string.h>
+
+/* Screen dimensions for Symphony S100 */
+#define SCREEN_W 240
+#define SCREEN_H 320
+
+/* Colors (RGB565) */
+#define COLOR_WHITE     VM_RGB565_ARGB(255, 255, 255, 255)
+#define COLOR_BLACK     VM_RGB565_ARGB(255, 20, 20, 20)
+#define COLOR_PINK      VM_RGB565_ARGB(255, 225, 48, 108)
+#define COLOR_DARK_BAR  VM_RGB565_ARGB(255, 30, 30, 45)
+#define COLOR_CARD_BG   VM_RGB565_ARGB(255, 240, 240, 245)
+#define COLOR_GREEN     VM_RGB565_ARGB(255, 0, 160, 60)
+#define COLOR_RED       VM_RGB565_ARGB(255, 220, 30, 30)
+#define COLOR_CARD      VM_RGB565_ARGB(255, 250, 250, 252)
+#define COLOR_BLUE      VM_RGB565_ARGB(255, 40, 110, 210)
+
+#define POST_COUNT 3
+#define FEED_URL "http://192.168.0.100:8080/dxpinsta_feed.json?post=0"
+
+
+typedef struct {
+    const char *user;
+    const char *tag;
+    const char *caption;
+    int likes;
+    int comments;
+    int liked;
+    int saved;
+} FeedPost;
+
+static VMINT layer_hdl[1] = {-1};
+static int current_tab = 0;      /* 0:Home, 1:Find, 2:Post, 3:Like, 4:Me */
+static int is_online = 0;        /* 1 = Net Ase, 0 = MB Nai / Offline */
+static int post_idx = 0;         /* Current feed post index (0..2) */
+static int find_idx = 0;         /* Explore topic index */
+static int draft_idx = 0;
+static int in_settings = 0;      /* 0: Normal tabs, 1: Settings view */
+static int settings_sel = 0;     /* 0..3 selected row, 4 = Back */
+static int lite_mode = 1;        /* 1 = Low data lite mode on */
+static int fast_swipe = 0;       /* 0 = Normal (24px), 1 = Fast (16px) */
+static int key_sound = 1;        /* 1 = Sound/feedback on */
+static int auto_cache = 1;       /* 1 = Offline cache enabled */
+static char remote_user[32] = "@relay_live";
+static char remote_tag[32] = "[ Live Feed ]";
+static char remote_caption[64] = "Tap Refresh to fetch server post";
+static int remote_likes = 0;
+static int remote_loaded = 0;
+static char net_status_msg[48] = "Ready";
+
+
+        /* Draft caption index */
+
+/* Touch tracking for Swipe Up / Down */
+static int pen_is_down = 0;
+static int pen_start_x = 0;
+static int pen_start_y = 0;
+static int pen_last_y = 0;
+static int swipe_delta_y = 0;
+
+static FeedPost posts[POST_COUNT] = {
+    {"@djxpritom", "[ Drift Phonk Mix ]", "Symphony S100 MRE build!", 128, 14, 0, 0},
+    {"@itzpritom_004", "[ Typo & UI Lab ]", "240x320 dual-touch screen", 215, 23, 0, 0},
+    {"@bankcoloni_fc", "[ Matchday XI ]", "Striker mode & squad prep", 94, 9, 0, 0}
+
+};
+static const char *find_topics[3] = {
+    "#DJXPRITOM #MRE #Phonk",
+    "#SymphonyS100 #VXP #C",
+    "#OldDhaka #Tech #Creator"
+};
+
+static const char *draft_texts[3] = {
+    "Testing DXPinsta on S100",
+    "New Phonk loop ready!",
+    "Checking mobile data status"
+
+};
+void check_mobile_data_status(void) {
+    VMINT sim_count = vm_sim_get_active_sim_card();
+    if (sim_count <= 0) {
+        is_online = 0;
+        return;
+    }
+    if (vm_http_get_current_handle() >= 0 || sim_count > 0) {
+        is_online = 1;
+    } else {
+        is_online = 0;
+    }
+}
+
+void draw_text(VMUINT8 *buf, int x, int y, const char *str, VMUINT16 color) {
+    VMWCHAR wstr[128];
+    vm_ascii_to_ucs2(wstr, sizeof(wstr), (VMSTR)str);
+    vm_graphic_textout(buf, x, y, wstr, vm_wstrlen(wstr), color);
+}
+
+void draw_header(VMUINT8 *buf) {
+    vm_graphic_fill_rect(buf, 0, 0, SCREEN_W, 32, COLOR_PINK, COLOR_PINK);
+    draw_text((VMUINT8 *)buf, 10, 8, "DXPinsta", COLOR_WHITE);
+
+    if (is_online) {
+        vm_graphic_fill_rect(buf, 145, 7, 86, 18, COLOR_GREEN, COLOR_GREEN);
+        draw_text((VMUINT8 *)buf, 152, 9, "Net Ase", COLOR_WHITE);
+    } else {
+        vm_graphic_fill_rect(buf, 130, 7, 102, 18, COLOR_RED, COLOR_RED);
+        draw_text((VMUINT8 *)buf, 135, 9, "MB Nai / Off", COLOR_WHITE);
+    }
+}
+
+void draw_bottom_bar(VMUINT8 *buf) {
+    const char *tabs[5] = {"Home", "Find", "Post", "Like", "Me"    int tab_w = SCREEN_W / 5;
+    int bar_y = SCREEN_H - 34;
+
+    vm_graphic_fill_rect(buf, 0, bar_y, SCREEN_W, 34, COLOR_DARK_BAR, COLOR_DARK_BAR);
+
+    for (int i = 0; i < 5; i++) {
+        int tx = i * tab_w;
+        if (i == current_tab) {
+            vm_graphic_fill_rect(buf, tx + 2, bar_y + 3, tab_w - 4, 28, COLOR_PINK, COLOR_PINK);
+        }
+        draw_text((VMUINT8 *)buf, tx + 8, bar_y + 10, tabs[i], COLOR_WHITE);
+    }
+}
+
+static void draw_settings_screen(VMUINT8 *buf, int content_y);
+
+void render_screen(void);
+void render_screen(void) {
+    VMUINT8 *buf;
+    if (layer_hdl[0] < 0) return;
+
+    buf = vm_graphic_get_layer_buffer(layer_hdl[0]);
+    vm_graphic_fill_rect(buf, 0, 0, SCREEN_W, SCREEN_H, COLOR_CARD_BG, COLOR_CARD_BG);
+
+    draw_header(buf);
+
+    int content_y = 36;
+    if (!is_online) {
+        vm_graphic_fill_rect(buf, 6, 35, SCREEN_W - 12, 20, COLOR_RED, COLOR_RED);
+        draw_text((VMUINT8 *)buf, 12, 38, "Data/MB nai! Offline mode", COLOR_WHITE);
+        content_y = 58;
+    }
+
+    if (current_tab == 0) {
+        /* HOME FEED WITH SWIPE UP / DOWN */
+        FeedPost *p = &posts[post_idx];
+        int card_h = is_online ? 216 : 194;
+        int visual_shift = 0;
+
+        if (pen_is_down) {
+            visual_shift = swipe_delta_y / 4;
+            if (visual_shift > 14) visual_shift = 14;
+            if (visual_shift < -14) visual_shift = -14;
+        }
+
+        vm_graphic_fill_rect(buf, 8, content_y, SCREEN_W - 16, card_h, COLOR_CARD, COLOR_CARD);
+
+        char top_line[64];
+        sprintf(top_line, "%s (%d/%d)", p->user, post_idx + 1, POST_COUNT);
+        draw_text((VMUINT8 *)buf, 14, content_y + 6, top_line, COLOR_BLACK);
+        draw_text((VMUINT8 *)buf, 152, content_y + 6, "Swipe U/D", COLOR_PINK);
+
+        /* Post media area shifts slightly while dragging */
+        int box_y = content_y + 24 + visual_shift;
+        vm_graphic_fill_rect(buf, 14, box_y, SCREEN_W - 28, 84, COLOR_DARK_BAR, COLOR_DARK_BAR);
+        draw_text((VMUINT8 *)buf, 26, box_y + 34, p->tag, COLOR_WHITE);
+
+        /* Action Row: Like | Comment | Save */
+        int act_y = content_y + (is_online ? 116 : 112);
+        char like_buf[28];
+        sprintf(like_buf, "%s %d", p->liked ? "<3" : "Like", p->likes);
+        vm_graphic_fill_rect(buf, 14, act_y, 74, 22, p->liked ? COLOR_PINK : COLOR_WHITE, COLOR_PINK);
+        draw_text((VMUINT8 *)buf, 20, act_y + 5, like_buf, p->liked ? COLOR_WHITE : COLOR_BLACK);
+
+        char cmt_buf[24];
+        sprintf(cmt_buf, "+Cmt %d", p->comments);
+        vm_graphic_fill_rect(buf, 94, act_y, 68, 22, COLOR_WHITE, COLOR_BLUE);
+        draw_text((VMUINT8 *)buf, 100, act_y + 5, cmt_buf, COLOR_BLACK);
+
+        vm_graphic_fill_rect(buf, 168, act_y, 58, 22, p->saved ? COLOR_BLUE : COLOR_WHITE, COLOR_BLUE);
+        draw_text((VMUINT8 *)buf, 174, act_y + 5, p->saved ? "Saved" : "Save", p->saved ? COLOR_WHITE : COLOR_BLACK);
+
+        /* Caption */
+        draw_text((VMUINT8 *)buf, 14, act_y + 28, p->caption, COLOR_BLACK);
+
+        /* Remote / API Feed Status Line */
+        if (remote_loaded) {
+            char r_line[64];
+            snprintf(r_line, sizeof(r_line), "API %s: %s (%d)", remote_user, remote_caption, remote_likes);
+            draw_text((VMUINT8 *)buf, 14, act_y + 46, r_line, COLOR_BLUE);
+        } else {
+            draw_text((VMUINT8 *)buf, 14, act_y + 46, net_status_msg, is_online ? COLOR_GREEN : COLOR_RED);
+        }
+    }
+    else if (current_tab == 1) {
+        /* FIND / EXPLORE */
+        draw_text((VMUINT8 *)buf, 14, content_y + 8, "Trending & Search:", COLOR_BLACK);
+        vm_graphic_fill_rect(buf, 14, content_y + 30, SCREEN_W - 28, 28, COLOR_WHITE, COLOR_WHITE);
+        draw_text((VMUINT8 *)buf, 20, content_y + 37, find_topics[find_idx], COLOR_PINK);
+
+        vm_graphic_fill_rect(buf, 14, content_y + 68, 150, 26, COLOR_DARK_BAR, COLOR_DARK_BAR);
+        draw_text((VMUINT8 *)buf, 22, content_y + 75, "Next Tag (Tap/OK)", COLOR_WHITE);
+
+        draw_text((VMUINT8 *)buf, 14, content_y + 106, is_online ? "Status: Online feed ready" : "Status: No MB / Cached tags", COLOR_BLACK);
+    }
+    else if (current_tab == 2) {
+        /* POST COMPOSER */
+        draw_text((VMUINT8 *)buf, 14, content_y + 8, "New Post Draft:", COLOR_BLACK);
+        vm_graphic_fill_rect(buf, 14, content_y + 30, SCREEN_W - 28, 34, COLOR_WHITE, COLOR_WHITE);
+        draw_text((VMUINT8 *)buf, 20, content_y + 40, draft_texts[draft_idx], COLOR_BLACK);
+
+        vm_graphic_fill_rect(buf, 14, content_y + 74, 170, 26, COLOR_PINK, COLOR_PINK);
+        draw_text((VMUINT8 *)buf, 22, content_y + 81, "Change Draft (Tap/OK)", COLOR_WHITE);
+
+        draw_text((VMUINT8 *)buf, 14, content_y + 112, is_online ? "Net Ase: Ready to post!" : "MB Nai: Saved to draft", is_online ? COLOR_GREEN : COLOR_RED);
+    }
+    else if (current_tab == 3) {
+        /* ACTIVITY / LIKES */
+        draw_text((VMUINT8 *)buf, 14, content_y + 8, "Recent Activity:", COLOR_BLACK);
+        draw_text((VMUINT8 *)buf, 14, content_y + 32, "* @mihir_datta_ liked post", COLOR_BLACK);
+        draw_text((VMUINT8 *)buf, 14, content_y + 54, "* @debraj commented: Nice!", COLOR_BLACK);
+        draw_text((VMUINT8 *)buf, 14, content_y + 76, "* @paromita started following", COLOR_BLACK);
+    }
+    else if (current_tab == 4) {
+        /* PROFILE */
+        draw_text((VMUINT8 *)buf, 14, content_y + 8, "User: @itzpritom_004", COLOR_BLACK);
+        draw_text((VMUINT8 *)buf, 14, content_y + 28, "Name: Pritom Samaddar", COLOR_BLACK);
+        draw_text((VMUINT8 *)buf, 14, content_y + 48, "Phone: Symphony S100", COLOR_PINK);
+        draw_text((VMUINT8 *)buf, 14, content_y + 70, "Posts: 12 | Followers: 450", COLOR_BLACK);
+
+        vm_graphic_fill_rect(buf, 14, content_y + 98, 165, 26, COLOR_DARK_BAR, COLOR_DARK_BAR);
+        draw_text((VMUINT8 *)buf, 22, content_y + 104, "Recheck Net / MB", COLOR_WHITE);
+
+        vm_graphic_fill_rect(buf, 14, content_y + 130, 165, 26, COLOR_PINK, COLOR_PINK);
+        draw_text((VMUINT8 *)buf, 22, content_y + 136, "Open Settings", COLOR_WHITE);
+    }
+
+    if (current_tab == 4 && in_settings) {
+        vm_graphic_fill_rect(buf, 6, content_y - 2, SCREEN_W - 12, 192, COLOR_CARD_BG, COLOR_CARD_BG);
+        draw_settings_screen(buf, content_y);
+    }
+
+    draw_bottom_bar(buf);
+    vm_graphic_flush_layer(layer_hdl, 1);
+}
+
+static void extract_json_str(const char *json, const char *key, char *out, int out_sz) {
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '"') p++;
+    int i = 0;
+    while (*p && *p != '"' && *p != ',' && *p != '}' && i < out_sz - 1) {
+        out[i++] = *p++;
+    }
+    out[i] = '\0';
+}
+
+static int extract_json_int(const char *json, const char *key, int fallback) {
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return fallback;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return fallback;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return fallback;
+    int val = 0;
+    while (*p >= '0' && *p <= '9') {
+        val = (val * 10) + (*p - '0');
+        p++;
+    }
+    return val;
+}
+
+static void fetch_remote_feed(void) {
+    VMINT sim_count = vm_sim_get_active_sim_card();
+    if (sim_count <= 0) {
+        is_online = 0;
+        snprintf(net_status_msg, sizeof(net_status_msg), "SIM/MB nai!");
+        render_screen();
+        return;
+    }
+
+    http_request_t req;
+    http_session_t sess;
+    memset(&req, 0, sizeof(req));
+    memset(&sess, 0, sizeof(sess));
+
+    int rc = vm_http_request(&req, &sess);
+    if (rc < 0) {
+        is_online = 0;
+        snprintf(net_status_msg, sizeof(net_status_msg), "MB nai / HTTP err %d", rc);
+    } else {
+        is_online = 1;
+        snprintf(net_status_msg, sizeof(net_status_msg), "Net OK (req %d)", rc);
+    }
+    render_screen();
+}
+
+
+
+#ifndef DXP_STORY_READY_NOW
+#define DXP_STORY_READY_NOW
+
+#endif
+
+
+static int get_swipe_threshold(void) {
+    return fast_swipe ? 16 : 24;
+}
+
+static void toggle_setting_item(int idx) {
+    if (idx == 0) lite_mode = !lite_mode;
+    else if (idx == 1) fast_swipe = !fast_swipe;
+    else if (idx == 2) key_sound = !key_sound;
+    else if (idx == 3) auto_cache = !auto_cache;
+    else if (idx == 4) in_settings = 0;
+}
+
+static void draw_settings_screen(VMUINT8 *buf, int content_y) {
+    const char *labels[4] = {
+        "Lite Data Mode",
+        "Fast Swipe",
+        "Key Feedback",
+        "Offline Cache"
+        int states[4];
+    states[0] = lite_mode;
+    states[1] = fast_swipe;
+    states[2] = key_sound;
+    states[3] = auto_cache;
+
+    draw_text((VMUINT8 *)buf, 14, content_y + 4, "DXPinsta Settings", COLOR_BLACK);
+
+    for (int i = 0; i < 4; i++) {
+        int ry = content_y + 24 + (i * 32);
+        int selected = (settings_sel == i);
+        vm_graphic_fill_rect(buf, 12, ry, SCREEN_W - 24, 26,
+                             selected ? COLOR_DARK_BAR : COLOR_WHITE,
+                             selected ? COLOR_PINK : COLOR_DARK_BAR);
+        draw_text((VMUINT8 *)buf, 18, ry + 7, labels[i], selected ? COLOR_WHITE : COLOR_BLACK);
+
+        vm_graphic_fill_rect(buf, 152, ry + 4, 62, 18,
+                             states[i] ? COLOR_GREEN : COLOR_RED,
+                             states[i] ? COLOR_GREEN : COLOR_RED);
+        draw_text((VMUINT8 *)buf, 164, ry + 6, states[i] ? "ON" : "OFF", COLOR_WHITE);
+    }
+
+    int back_y = content_y + 156;
+    int back_sel = (settings_sel == 4);
+    vm_graphic_fill_rect(buf, 12, back_y, 110, 26,
+                         back_sel ? COLOR_PINK : COLOR_DARK_BAR,
+                         back_sel ? COLOR_PINK : COLOR_DARK_BAR);
+    draw_text((VMUINT8 *)buf, 22, back_y + 7, "< Back to Me", COLOR_WHITE);
+}
+
+static void step_feed_post(int delta) {
+    post_idx = (post_idx + delta + POST_COUNT) % POST_COUNT;
+}
+
+/* Keypad Handler (Symphony S100 Physical Keys) */
+void handle_key_event(VMINT event, VMINT keycode) {
+    if (event != VM_KEY_EVENT_UP) return;
+
+    if (current_tab == 4 && in_settings) {
+        if (keycode == VM_KEY_DOWN || keycode == VM_KEY_NUM8) {
+            settings_sel = (settings_sel + 1) % 5;
+        } else if (keycode == VM_KEY_UP || keycode == VM_KEY_NUM2) {
+            settings_sel = (settings_sel + 4) % 5;
+        } else if (keycode == VM_KEY_OK || keycode == VM_KEY_NUM5 || keycode == VM_KEY_RIGHT || keycode == VM_KEY_LEFT) {
+            toggle_setting_item(settings_sel);
+        } else if (keycode == VM_KEY_RIGHT_SOFTKEY) {
+            in_settings = 0;
+        }
+        render_screen();
+        return;
+    }
+
+    if (keycode == VM_KEY_RIGHT) {
+        current_tab = (current_tab + 1) % 5;
+    } else if (keycode == VM_KEY_LEFT) {
+        current_tab = (current_tab + 4) % 5;
+    } else if (keycode == VM_KEY_DOWN || keycode == VM_KEY_NUM8) {
+        if (current_tab == 0) step_feed_post(1);
+    } else if (keycode == VM_KEY_UP || keycode == VM_KEY_NUM2) {
+        if (current_tab == 0) step_feed_post(-1);
+    } else if (keycode == VM_KEY_OK || keycode == VM_KEY_NUM5) {
+        if (current_tab == 0) {
+            FeedPost *p = &posts[post_idx];
+            p->liked = !p->liked;
+            p->likes += p->liked ? 1 : -1;
+        } else if (current_tab == 1) {
+            find_idx = (find_idx + 1) % 3;
+        } else if (current_tab == 2) {
+            draft_idx = (draft_idx + 1) % 3;
+        } else if (current_tab == 4) {
+            in_settings = 1;
+            settings_sel = 0;
+        }
+    } else if (keycode == VM_KEY_RIGHT_SOFTKEY) {
+        vm_exit_app();
+        return;
+    }
+    render_screen();
+}
+
+/* Touch Screen Handler (Tap + Move Swipe) */
+void handle_pen_event(VMINT event, VMINT x, VMINT y) {
+    if (event == VM_PEN_EVENT_MOVE) {
+        if (!pen_is_down) {
+            pen_is_down = 1;
+            pen_start_x = x;
+            pen_start_y = y;
+        }
+        pen_last_y = y;
+        swipe_delta_y = y - pen_start_y;
+        if (current_tab == 0 && (swipe_delta_y >= 12 || swipe_delta_y <= -12)) {
+            render_screen();
+        }
+        return;
+    }
+
+    if (event == VM_PEN_EVENT_TAP) {
+        int total_dy = pen_is_down ? (y - pen_start_y) : 0;
+        int abs_dy = total_dy < 0 ? -total_dy : total_dy;
+        int had_drag = pen_is_down;
+
+        pen_is_down = 0;
+        swipe_delta_y = 0;
+
+        if (had_drag && abs_dy >= get_swipe_threshold()) {
+            if (current_tab == 0) {
+                if (total_dy < 0) {
+                    step_feed_post(1);
+                } else {
+                    step_feed_post(-1);
+                }
+            }
+            render_screen();
+            return;
+        }
+
+        if (y >= SCREEN_H - 34) {
+            int tapped_tab = x / (SCREEN_W / 5);
+            if (tapped_tab >= 0 && tapped_tab < 5) {
+                current_tab = tapped_tab;
+                in_settings = 0;
+                render_screen();
+                return;
+            }
+        }
+
+        if (y <= 32 && x >= 130) {
+            check_mobile_data_status();
+            render_screen();
+            return;
+        }
+
+        if (current_tab == 0) {
+            int act_y = (is_online ? 36 : 58) + (is_online ? 116 : 112);
+            FeedPost *p = &posts[post_idx];
+            if (y >= act_y && y <= act_y + 26) {
+                if (x >= 14 && x <= 88) {
+                    p->liked = !p->liked;
+                    p->likes += p->liked ? 1 : -1;
+                } else if (x >= 94 && x <= 162) {
+                    p->comments += 1;
+                } else if (x >= 168 && x <= 226) {
+                    p->saved = !p->saved;
+                }
+            }
+        } else if (current_tab == 1) {
+            find_idx = (find_idx + 1) % 3;
+        } else if (current_tab == 2) {
+            draft_idx = (draft_idx + 1) % 3;
+        } else if (current_tab == 4) {
+            int cy = is_online ? 36 : 58;
+            if (in_settings) {
+                for (int i = 0; i < 4; i++) {
+                    int ry = cy + 24 + (i * 32);
+                    if (y >= ry && y <= ry + 26 && x >= 12 && x <= SCREEN_W - 12) {
+                        settings_sel = i;
+                        toggle_setting_item(i);
+                        render_screen();
+                        return;
+                    }
+                }
+                int back_y = cy + 156;
+                if (y >= back_y && y <= back_y + 26 && x >= 12 && x <= 122) {
+                    settings_sel = 4;
+                    in_settings = 0;
+                    render_screen();
+                    return;
+                }
+            } else {
+                if (y >= cy + 98 && y <= cy + 124 && x >= 14 && x <= 179) {
+                    check_mobile_data_status();
+                    is_online = !is_online;
+                } else if (y >= cy + 130 && y <= cy + 156 && x >= 14 && x <= 179) {
+                    in_settings = 1;
+                    settings_sel = 0;
+                }
+            }
+        }
+
+        render_screen();
+    }
+}
+
+/* System Lifecycle Events */
+void handle_sysevt(VMINT message, VMINT param) {
+    switch (message) {
+        case VM_MSG_CREATE:
+        case VM_MSG_ACTIVE:
+            layer_hdl[0] = vm_graphic_create_layer(0, 0, SCREEN_W, SCREEN_H, -1);
+            vm_graphic_set_clip(0, 0, SCREEN_W, SCREEN_H);
+            check_mobile_data_status();
+            render_screen();
+            break;
+        case VM_MSG_PAINT:
+            render_screen();
+            break;
+        case VM_MSG_INACTIVE:
+            if (layer_hdl[0] >= 0) {
+                vm_graphic_delete_layer(layer_hdl[0]);
+                layer_hdl[0] = -1;
+            }
+            break;
+        case VM_MSG_QUIT:
+            if (layer_hdl[0] >= 0) {
+                vm_graphic_delete_layer(layer_hdl[0]);
+            }
+            break;
+    }
+}
+
+void vm_main(void) {
+    vm_reg_sysevt_callback(handle_sysevt);
+    vm_reg_keyboard_callback(handle_key_event);
+    vm_reg_pen_callback(handle_pen_event);
+}
+
+
+static int story_mode = 0;
+static int story_idx = 0;
+static int story_seen[3] = {0, 0, 0};
+static const char *story_users[3] = {"@djxpritom", "@stop_tv", "@old_dhaka_lab"};
+static const char *story_lines[3] = {
+    "24h Story: S100 VXP live build!",
+    "24h Story: Low-MB feed active.",
+    "24h Story: Classic keypad ready."
+};
+
+static int comment_box_open = 0;
+static char comment_draft[96] = "";
+static char last_posted_comment[96] = "Nice post!";
+static int cmt_preset_idx = 0;
+static const char *cmt_presets[5] = {
+    "Fire edit!",
+    "Keep going!",
+    "S100 gang!",
+    "Solid vibe.",
+    "Respect."
+};
+
+static void open_story_viewer(int idx) {
+    if (idx < 0) idx = 0;
+    if (idx >= 3) idx = 2;
+    story_idx = idx;
+    story_seen[story_idx] = 1;
+    story_mode = 1;
+    render_screen();
+}
+
+static void next_story_item(int delta) {
+    story_idx = (story_idx + delta + 3) % 3;
+    story_seen[story_idx] = 1;
+    render_screen();
+}
+
+static void draw_story_above_post(unsigned short *buf) {
+    int sy = 52;
+    draw_rect((VMUINT8 *)buf, 8, sy, 224, 34, COLOR_WHITE);
+    draw_rect((VMUINT8 *)buf, 8, sy, 224, 2, COLOR_BLUE);
+    draw_rect((VMUINT8 *)buf, 8, sy + 32, 224, 2, COLOR_CARD);
+
+    const char *tags[3] = {"[1]DJX", "[2]STOP", "[3]LAB"};
+    int xs[3] = {12, 86, 160};
+    for (int i = 0; i < 3; i++) {
+        unsigned short border_col = story_seen[i] ? COLOR_CARD : COLOR_RED;
+        draw_rect((VMUINT8 *)buf, xs[i], sy + 5, 66, 22, border_col);
+        draw_rect((VMUINT8 *)buf, xs[i] + 2, sy + 7, 62, 18, COLOR_WHITE);
+        char lbl[24];
+        snprintf(lbl, sizeof(lbl), "%s%s", tags[i], story_seen[i] ? "." : "*");
+        draw_text((VMUINT8 *)buf, xs[i] + 5, sy + 12, lbl, story_seen[i] ? COLOR_BLACK : COLOR_BLUE);
+    }
+}
+static void draw_comment_text_box(unsigned short *buf) {
+    if (!comment_box_open) return;
+    draw_rect((VMUINT8 *)buf, 10, 88, 220, 128, COLOR_WHITE);
+    draw_rect((VMUINT8 *)buf, 10, 88, 220, 22, COLOR_BLUE);
+    draw_text((VMUINT8 *)buf, 16, 94, "Write Comment (Text Box)", COLOR_WHITE);
+
+    draw_rect((VMUINT8 *)buf, 16, 118, 208, 36, COLOR_CARD);
+    draw_rect((VMUINT8 *)buf, 18, 120, 204, 32, COLOR_WHITE);
+    draw_text((VMUINT8 *)buf, 22, 130, comment_draft[0] ? comment_draft : "Type or pick text...", COLOR_BLACK);
+
+    char hint[64];
+    snprintf(hint, sizeof(hint), "Pick[%d/5]: %s", cmt_preset_idx + 1, cmt_presets[cmt_preset_idx]);
+    draw_text((VMUINT8 *)buf, 16, 162, hint, COLOR_BLUE);
+    draw_text((VMUINT8 *)buf, 16, 180, "2/8:Cycle | 5/OK:Send | 0/#:Close", COLOR_RED);
+}
+
+static int handle_comment_box_key(VMINT key_code) {
+    if (!comment_box_open) return 0;
+    if (key_code == VM_KEY_NUM2 || key_code == VM_KEY_UP) {
+        cmt_preset_idx = (cmt_preset_idx + 1) % 5;
+        snprintf(comment_draft, sizeof(comment_draft), "%s", cmt_presets[cmt_preset_idx]);
+        render_screen();
+        return 1;
+    }
+    if (key_code == VM_KEY_NUM8 || key_code == VM_KEY_DOWN) {
+        cmt_preset_idx = (cmt_preset_idx + 4) % 5;
+        snprintf(comment_draft, sizeof(comment_draft), "%s", cmt_presets[cmt_preset_idx]);
+        render_screen();
+        return 1;
+    }
+    if (key_code == VM_KEY_NUM5 || key_code == VM_KEY_OK) {
+        if (comment_draft[0]) {
+            snprintf(last_posted_comment, sizeof(last_posted_comment), "%s", comment_draft);
+        } else {
+            snprintf(last_posted_comment, sizeof(last_posted_comment), "%s", cmt_presets[cmt_preset_idx]);
+        }
+        comment_box_open = 0;
+        render_screen();
+        return 1;
+    }
+    if (key_code == VM_KEY_NUM0 || key_code == VM_KEY_POUND || key_code == VM_KEY_CLEAR) {
+        comment_box_open = 0;
+        render_screen();
+        return 1;
+    }
+    return 1;
+}
+
+static int handle_story_key(VMINT key_code) {
+    if (!story_mode) {
+        if (key_code == VM_KEY_NUM1 || key_code == VM_KEY_STAR) {
+            open_story_viewer(0);
+            return 1;
+        }
+        if (key_code == VM_KEY_NUM2) {
+            open_story_viewer(1);
+            return 1;
+        }
+        return 0;
+    }
+    if (key_code == VM_KEY_NUM4 || key_code == VM_KEY_LEFT) {
+        next_story_item(-1);
+        return 1;
+    }
+    if (key_code == VM_KEY_NUM6 || key_code == VM_KEY_RIGHT || key_code == VM_KEY_OK) {
+        next_story_item(1);
+        return 1;
+    }
+    if (key_code == VM_KEY_NUM0 || key_code == VM_KEY_POUND || key_code == VM_KEY_CLEAR) {
+        story_mode = 0;
+        render_screen();
+        return 1;
+    }
+    return 1;
+
+}
