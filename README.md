@@ -14,8 +14,7 @@ An open-source, lightweight MRE (`.vxp`) client designed for `240x320` keypad fe
 - **Key 6:** Move simulated touch pointer.
 - **Key 9:** Trigger server sync (`200 OK` relay).
 
-## Build (`proot-distro`+Termux)
+## Build (`proot-distro`+Termux(android))
 Run inside your MRE build directory:
-
 ```bash
 make
